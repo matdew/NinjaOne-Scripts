@@ -390,8 +390,8 @@ $script:WuErrorMap = @{
     '0X80070643' = @{ Severity = 'Critical'; Text = 'Fatal error during installation - often component store or .NET servicing failure (0x80070643).'; Fix = 'Run DISM /RestoreHealth + SFC; for .NET updates, repair the .NET Framework.' }
     '0X80070652' = @{ Severity = 'Info'; Text = 'Another installation is already in progress (0x80070652).'; Fix = 'Wait for the in-flight install to finish (or reboot), then retry.' }
     '0X80070424' = @{ Severity = 'Critical'; Text = 'A required Windows Update service does not exist / is unregistered (0x80070424).'; Fix = 'Re-register the Windows Update services (see the Services section above).' }
-    '0X800F0984' = @{ Severity = 'Critical'; Text = 'Component store mismatch - a matching binary is missing (0x800F0984).'; Fix = 'Run DISM /Online /Cleanup-Image /RestoreHealth, then re-scan.' }
-    '0X800F0986' = @{ Severity = 'Critical'; Text = 'Component store corruption - applying a forward delta failed (0x800F0986).'; Fix = 'Run DISM /RestoreHealth; may need a repair install if the source is unavailable.' }
+    '0X800F0984' = @{ Severity = 'Critical'; Text = 'Component store mismatch - a matching binary is missing (0x800F0984).'; Fix = 'Read CBS.log for "Hydration failed for component ... on file ..." to identify the failing component. /RestoreHealth rarely fixes this when /ScanHealth is clean; compare that component''s WinSxS base payload with a healthy same-build device, or plan an in-place repair install if several components fail.' }
+    '0X800F0986' = @{ Severity = 'Critical'; Text = 'Component store corruption - applying a forward delta failed (0x800F0986).'; Fix = 'Read CBS.log for "Hydration failed for component ... on file ..." to identify the failing component. /RestoreHealth rarely fixes this when /ScanHealth is clean; compare that component''s WinSxS base payload with a healthy same-build device, or plan an in-place repair install if several components fail.' }
     '0X80092003' = @{ Severity = 'Warning'; Text = 'Error reading or writing a file during a cryptographic operation (0x80092003), often catroot2.'; Fix = 'Reset catroot2 (rename with cryptsvc stopped), then re-scan.' }
     '0X80246002' = @{ Severity = 'Warning'; Text = 'Downloaded file hash did not match - corrupted download or a proxy altering content (0x80246002).'; Fix = 'Reset SoftwareDistribution and bypass content inspection for update endpoints, then re-scan.' }
     '0X80246007' = @{ Severity = 'Warning'; Text = 'The update has not been downloaded (0x80246007).'; Fix = 'Re-run the download/scan; check connectivity and BITS.' }
@@ -518,6 +518,10 @@ function Get-LogTail {
     return $lines
 }
 
+# Known-benign CBS/DISM lines that match the error keywords but never indicate a servicing failure.
+# A denylist, not an Info-level filter: real CBS failures are often logged at Info level.
+$script:LogNoisePattern = '(?i)performance datapoint is invalid|Not able to add .+ to Windows Error Report|lower than last tick count|Lookup in table by path failed|Time_InternalToPublic failed|EnumeratePathEx: FindFirstFile failed .*GLE = 0x3\b'
+
 function Select-UpdateLogLines {
     # Keep in-window error/warning lines, each paired with its parsed timestamp (null when unparseable).
     # CBS/DISM stamp 'yyyy-MM-dd HH:mm:ss'; decoded WU uses 'yyyy/MM/dd'.
@@ -529,6 +533,7 @@ function Select-UpdateLogLines {
     $out = New-Object System.Collections.Generic.List[object]
     foreach ($line in $Lines) {
         if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        if ($line -match $script:LogNoisePattern) { continue }
         $ts = $null
         if ($line -match '^\s*(\d{4})[-/](\d{2})[-/](\d{2})[ T](\d{2}):(\d{2}):(\d{2})') {
             try {
@@ -549,11 +554,14 @@ function Select-UpdateLogLines {
 $script:LogMarkerMap = @(
     [PSCustomObject]@{ Cause = 'Disk space'; Severity = 'Critical'; Pattern = '(?:0x)?80070070|not enough space|insufficient.*(disk|space)|ERROR_DISK_FULL|disk.*full'; Recommendation = 'Free disk space on the system drive / system partition (see the Disk section above), then retry.' }
     [PSCustomObject]@{ Cause = 'Missing sub-package manifest (UUP)'; Severity = 'Critical'; Pattern = '(?i)could not find missing package manifest/?cat for package|manifest of corrupted package:.*not found|after uup download,? some manifests are still missing|failed to collect corrupted payload'; Recommendation = 'WU''s online (UUP) repair ran but still cannot supply a needed sub-package manifest. Copy the named .mum/.cat from C:\Windows\Servicing\Packages on a known-good device at the identical build/patch level (icacls /save -> takeown -> replace -> icacls /restore to preserve the TrustedInstaller ACL), then re-run DISM /RestoreHealth.' }
+    # Must precede 'Component store corruption': its 'corrupt' pattern would swallow 'mark store corrupt'.
+    [PSCustomObject]@{ Cause = 'Delta hydration (PSFX) failure'; Severity = 'Critical'; Pattern = '(?:0x)?800f0986|(?:0x)?800f0984|PSFX_E_|Hydration failed|deltahydrator|delta_library\.cpp|Hashes for file member'; Recommendation = 'An update delta could not be applied to a stored base payload. DISM /ScanHealth usually reports healthy and /RestoreHealth usually does not fix this. Identify the component/file named in CBS.log (see "Named component(s)"), then compare that component''s WinSxS base payload with a healthy device at the same build, or test the delta chain (winsxs-hydration-repair: Test-ComponentDeltaChain.ps1). If many components are affected, plan an in-place repair install.' }
     [PSCustomObject]@{ Cause = 'Component store corruption'; Severity = 'Critical'; Pattern = '(?:0x)?800f0900|(?:0x)?80073712|(?:0x)?80073701|(?:0x)?800f0831|(?:0x)?80070490|CBS_E_XML_PARSER_FAILURE|STORE_CORRUPT|corrupt'; Recommendation = 'Run DISM /Online /Cleanup-Image /RestoreHealth then SFC /scannow. If RestoreHealth cannot self-repair, supply a matching-build source (DISM /RestoreHealth /Source:WIM:<path> /LimitAccess).' }
     [PSCustomObject]@{ Cause = 'Missing source/payload files'; Severity = 'Critical'; Pattern = '(?:0x)?800f081f|(?:0x)?800f0906|(?:0x)?800f0907|source files could not be found|cannot find the (file|source)'; Recommendation = 'Supply a known-good source with DISM /RestoreHealth /Source:.' }
     [PSCustomObject]@{ Cause = 'Access denied / file in use'; Severity = 'Warning'; Pattern = '(?:0x)?80070005|(?:0x)?80070020|access is denied|being used by another process|sharing violation'; Recommendation = 'Reboot to release locked files, or pause antivirus/backup agents, then retry.' }
     [PSCustomObject]@{ Cause = 'Network / proxy / download'; Severity = 'Warning'; Pattern = '(?:0x)?80072ee[27]|(?:0x)?80072efd|(?:0x)?8024402c|(?:0x)?80244022|name not resolved|could not (connect|be resolved)'; Recommendation = 'Check connectivity, proxy, and TLS (see the Connectivity sections above), then retry.' }
-    [PSCustomObject]@{ Cause = 'Servicing stack / pending operations'; Severity = 'Warning'; Pattern = '(?:0x)?80242017|pending\.xml|poqexec|reboot required|servicing stack'; Recommendation = 'Install the latest servicing stack update (SSU) and complete any pending reboot, then retry.' }
+    [PSCustomObject]@{ Cause = 'Servicing stack / pending operations'; Severity = 'Warning'; Pattern = '(?:0x)?80242017|pending\.xml|poqexec|reboot required(?!\s*[:=]\s*no)|servicing stack'; Recommendation = 'Install the latest servicing stack update (SSU) and complete any pending reboot, then retry.' }
+    [PSCustomObject]@{ Cause = 'System shutting down'; Severity = 'Info'; Pattern = '(?:0x)?8007045b|ERROR_SHUTDOWN_IN_PROGRESS'; Recommendation = 'A servicing call was refused because Windows was shutting down; benign unless it lines up with an interrupted install. Retry after the device is back up.' }
 )
 
 function Get-NamedPackages {
@@ -565,7 +573,9 @@ function Get-NamedPackages {
     $patterns = @(
         '(?i)Package(?:_\d+)?_for_[^\s,";]+',
         '(?i)[^\s,";\\/]+\.(?:mum|cat)',
-        '(?i)(?:corrupted\s+)?package:\s*([^\s,";]+)'
+        '(?i)(?:corrupted\s+)?package:\s*([^\s,";]+)',
+        '(?i)Hydration failed for component ([^,]+, version [\d.]+, arch \w+)',
+        '(?i)(?:on file|file member)\s*(?:\[l:\d+\])?''?([^\s''",]+)'
     )
     foreach ($line in $Lines) {
         $text = [string]$line
@@ -1441,6 +1451,40 @@ function Test-WuActivityRecency {
     } catch {
         Write-Report "Could not read installed update history: $($_.Exception.Message)"
     }
+
+    # Get-HotFix also lists servicing-stack updates, which can keep installing while every cumulative
+    # update fails. Read the newest installed (CurrentState 112) Package_for_RollupFix from the CBS registry.
+    try {
+        $pk = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\Packages'
+        $lcu = Get-ChildItem -Path $pk -ErrorAction Stop |
+            Where-Object { $_.PSChildName -like 'Package_for_RollupFix*' } |
+            ForEach-Object {
+                $p = Get-ItemProperty -Path $_.PSPath -ErrorAction SilentlyContinue
+                if ($p -and $p.CurrentState -eq 112 -and $p.InstallTimeHigh) {
+                    [PSCustomObject]@{
+                        Build     = ($_.PSChildName -split '~')[-1]
+                        Installed = [datetime]::FromFileTime(([int64]$p.InstallTimeHigh -shl 32) -bor [uint32]$p.InstallTimeLow)
+                    }
+                }
+            } |
+            Sort-Object Installed -Descending |
+            Select-Object -First 1
+
+        if ($lcu) {
+            $age = [int]((Get-Date) - $lcu.Installed).TotalDays
+            Write-Report "Last cumulative update  : $($lcu.Build) on $($lcu.Installed.ToString('yyyy-MM-dd')) ($age days ago)"
+            if ($age -ge 120) {
+                $detail = "No cumulative update has installed in $age days (last: $($lcu.Build) on $($lcu.Installed.ToString('yyyy-MM-dd')))."
+                if ($lastHotfix -and ((Get-Date) - $lastHotfix.InstalledOn).TotalDays -lt 120) {
+                    $detail += " Other updates (often servicing-stack updates) are still installing, so 'Last OS update' looks more recent than the patch level is."
+                }
+                Add-Finding -Category 'Update Activity' -Severity 'Critical' -Detail $detail `
+                    -Recommendation 'Review the Update Log Analysis findings for why cumulative updates fail (run with -LogAnalysis Force if it was skipped).'
+            }
+        }
+    } catch {
+        Write-Report "Could not read cumulative update state: $($_.Exception.Message)"
+    }
 }
 
 # Windows client end-of-servicing by build. REVIEW PERIODICALLY - snapshot compiled 2026-10 (servers: see ServerServicingTable).
@@ -2242,14 +2286,14 @@ function Invoke-UpdateLogAnalysis {
         $when = $outcome.Timestamp.ToString('yyyy-MM-dd HH:mm')
         Write-Report ''
         if ($outcome.Code -eq '0x00000000') {
-            Write-Report ('Last repair-session outcome ({0}, {1}): success (HRESULT 0x0 / S_OK).' -f $outcome.Log, $when)
+            Write-Report ('Last CBS/DISM session outcome ({0}, {1}): success (HRESULT 0x0 / S_OK).' -f $outcome.Log, $when)
             Add-Finding -Category 'Log Analysis' -Severity 'OK' `
-                -Detail ('The most recent CBS/DISM repair session finalized successfully (HRESULT 0x0 / S_OK) on {0} ({1}).' -f $when, $outcome.Log)
+                -Detail ('The most recent CBS/DISM session (repair or install) finalized successfully (HRESULT 0x0 / S_OK) on {0} ({1}).' -f $when, $outcome.Log)
         } else {
             $oInfo = Get-WuErrorInfo -ErrorCode $outcome.Code
-            Write-Report ('Last repair-session outcome ({0}, {1}): {2} - {3}' -f $outcome.Log, $when, $outcome.Code, $oInfo.Text)
+            Write-Report ('Last CBS/DISM session outcome ({0}, {1}): {2} - {3}' -f $outcome.Log, $when, $outcome.Code, $oInfo.Text)
             Add-Finding -Category 'Log Analysis' -Severity $oInfo.Severity `
-                -Detail ('The most recent CBS/DISM repair session ({0}, {1}) finalized with {2}: {3}' -f $outcome.Log, $when, $outcome.Code, $oInfo.Text) `
+                -Detail ('The most recent CBS/DISM session (repair or install) ({0}, {1}) finalized with {2}: {3}' -f $outcome.Log, $when, $outcome.Code, $oInfo.Text) `
                 -Recommendation $oInfo.Fix
         }
     }
