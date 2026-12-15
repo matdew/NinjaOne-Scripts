@@ -124,6 +124,10 @@ $script:EmitObjects = [bool]$AsObject
 # Per-section detail is suppressed by default; -Detailed (or the 'detailed' script var) turns it on. Resolved in Main.
 $script:ShowDetails = [bool]$Detailed
 
+# Detail lines are buffered and printed after the Issue Summary: NinjaOne keeps only the first ~10k
+# characters of output, so the summary must come first or a -Detailed run loses it.
+$script:DetailBuffer = New-Object System.Collections.Generic.List[string]
+
 #region Helpers
 
 function Add-Finding {
@@ -157,10 +161,17 @@ function Write-Summary {
 
 function Write-Report {
     # Per-section detail sink; suppressed unless -Detailed, so the default run shows only the summary.
+    # Buffered rather than written so it can follow the summary (see $script:DetailBuffer).
     param([Parameter(Position = 0)][AllowEmptyString()][AllowNull()][string]$Message = '')
 
     if (-not $script:ShowDetails) { return }
-    Write-Summary $Message
+    $script:DetailBuffer.Add([string]$Message)
+}
+
+function Write-DetailBuffer {
+    # Emit the buffered per-section detail once, after the summary (or after a failure message).
+    foreach ($line in $script:DetailBuffer) { Write-Summary $line }
+    $script:DetailBuffer.Clear()
 }
 
 function Write-Section {
@@ -690,7 +701,7 @@ function Get-OsSummary {
 
 function Test-WuServiceHealth {
     Write-Section -Title 'Windows Update Services'
-    Write-Report 'Note: most of these services are demand-start (Manual) and are only expected to be Running while an update scan/download/install is active. A Stopped state at idle is normal; what matters is that the service is not Disabled and can start on demand.'
+    Write-Report 'Stopped at idle is normal for demand-start services; only Disabled is a problem.'
 
     $definitions = @(
         [PSCustomObject]@{ Name = 'wuauserv'; Display = 'Windows Update'; MustNotBeDisabled = $true; ShouldRun = $false },
@@ -1274,15 +1285,7 @@ function Get-Tls12Status {
 function Get-ProxyConfiguration {
     Write-Section -Title 'Proxy Configuration'
 
-    # netsh output is localized (display only); WinHttpSettings blob is the language-independent source.
-    try {
-        $winhttp = (& netsh winhttp show proxy 2>&1) | Out-String
-        Write-Report 'WinHTTP (system) proxy:'
-        Write-Report ($winhttp.Trim())
-    } catch {
-        Write-Report "Unable to read WinHTTP proxy: $($_.Exception.Message)"
-    }
-
+    # WinHttpSettings blob is the language-independent source; localized netsh output is only a fallback display.
     try {
         $connPath = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\Connections'
         $conn = Get-ItemProperty -Path $connPath -Name WinHttpSettings -ErrorAction SilentlyContinue
@@ -1312,9 +1315,12 @@ function Get-ProxyConfiguration {
                         -Recommendation 'Confirm the proxy allow-lists Microsoft Update endpoints and bypasses TLS inspection for them.'
                 }
             }
+        } else {
+            $winhttp = (& netsh winhttp show proxy 2>&1) | Out-String
+            Write-Report ('WinHTTP proxy (netsh): ' + (($winhttp.Trim() -split "`r?`n" | Where-Object { $_ -match '\S' }) -join ' ').Trim())
         }
     } catch {
-        Write-Report "Unable to read WinHttpSettings: $($_.Exception.Message)"
+        Write-Report "Unable to read WinHTTP proxy: $($_.Exception.Message)"
     }
 
     # Runs as SYSTEM, so read the console user's hive explicitly instead of HKCU.
@@ -1724,11 +1730,14 @@ function Test-WuFailureEvents {
 
             $events = Get-WinEvent -FilterHashtable $filter -MaxEvents 200 -ErrorAction Stop
             foreach ($evt in $events) {
+                $kb = ''
+                try { if ([string]$evt.Message -match '\b(KB\d{6,8})\b') { $kb = $Matches[1] } } catch { Write-Verbose ('Ignored: ' + $_.Exception.Message) }
                 $collected.Add([PSCustomObject]@{
                         Time = $evt.TimeCreated
                         Id   = $evt.Id
                         Log  = $q.LogName
                         Code = (Get-WuEventErrorCode -EventRecord $evt)
+                        Kb   = $kb
                     })
             }
         } catch {
@@ -1753,11 +1762,17 @@ function Test-WuFailureEvents {
         $unique.Add($item)
     }
 
-    foreach ($item in ($unique | Select-Object -First 10)) {
+    # One line per error code (count, latest time, failing KBs) instead of one per event, to stay
+    # within NinjaOne's ~10k-character output limit. $unique is newest-first, so groups are too.
+    foreach ($codeGroup in ($unique | Group-Object { [string]$_.Code } | Select-Object -First 10)) {
+        $latestItem = $codeGroup.Group[0]
         $codeText = 'Unknown'
-        if ($item.Code) { $codeText = $item.Code }
-        $info = Get-WuErrorInfo -ErrorCode $item.Code
-        Write-Report ('{0}  {1,-12} [{2}] event {3}' -f $item.Time.ToString('yyyy-MM-dd HH:mm'), $codeText, $info.Severity, $item.Id)
+        if ($latestItem.Code) { $codeText = $latestItem.Code }
+        $info = Get-WuErrorInfo -ErrorCode $latestItem.Code
+        $kbs = @($codeGroup.Group | Where-Object { $_.Kb } | Select-Object -ExpandProperty Kb -Unique)
+        $kbText = ''
+        if ($kbs.Count -gt 0) { $kbText = '  ' + ($kbs -join ', ') }
+        Write-Report ('{0,-12} x{1,-3} latest {2}  [{3}]{4}' -f $codeText, $codeGroup.Count, $latestItem.Time.ToString('yyyy-MM-dd HH:mm'), $info.Severity, $kbText)
         Write-Report ('    -> {0}' -f $info.Text)
     }
 
@@ -1781,6 +1796,8 @@ function Test-WuFailureEvents {
     if ($latestCode -ne $worstCode) {
         $detail += " Most recent was $latestCode on $($latest.Time.ToString('yyyy-MM-dd HH:mm'))."
     }
+    $failedKbs = @($unique | Where-Object { $_.Kb } | Select-Object -ExpandProperty Kb -Unique | Select-Object -First 5)
+    if ($failedKbs.Count -gt 0) { $detail += ' Failing update(s): ' + ($failedKbs -join ', ') + '.' }
 
     # Signal the log-analysis check that there is something worth digging into.
     $script:UpdateFailuresDetected = $true
@@ -2235,7 +2252,6 @@ function Invoke-UpdateLogAnalysis {
     $wuDecodeOk = $false
     try {
         if (Get-Command Get-WindowsUpdateLog -ErrorAction SilentlyContinue) {
-            Write-Report 'Decoding WindowsUpdate.log (this can take a moment)...'
             $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
             $proc = Start-Process -FilePath $psExe `
                 -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', "Get-WindowsUpdateLog -LogPath '$wuDecoded'") `
@@ -2332,7 +2348,12 @@ function Invoke-UpdateLogAnalysis {
         for ($i = 0; $i -lt $topGroups.Count; $i++) {
             $group = $topGroups[$i]
             $stats = Get-CauseRecurrence -Group $group.Group
-            $samples = @($group.Group | Select-Object -ExpandProperty Line -Unique | Select-Object -First 5)
+            # NinjaOne keeps ~10k chars of output: 3 short samples, preferring lines over WU source-trace
+            # lines ('file = ...cpp, line = N'), which identify nothing a technician can act on.
+            $uniqueLines = @($group.Group | Select-Object -ExpandProperty Line -Unique)
+            $informative = @($uniqueLines | Where-Object { $_ -notmatch '(?i)\bfile = \S+, line = \d+' })
+            if ($informative.Count -eq 0) { $informative = $uniqueLines }
+            $samples = @($informative | Select-Object -First 3 | ForEach-Object { if ($_.Length -gt 200) { $_.Substring(0, 197) + '...' } else { $_ } })
             $namedPackages = @(Get-NamedPackages -Lines $group.Group.Line)
 
             $span = ''
@@ -2343,8 +2364,8 @@ function Invoke-UpdateLogAnalysis {
 
             Write-Report ''
             Write-Report ('Probable cause: {0} ({1} occurrence(s){2}).' -f $group.Name, $stats.Occurrences, $span)
-            foreach ($s in $samples) { Write-Report "    $s" }
             if ($namedPackages.Count -gt 0) { Write-Report ('Named package(s)/manifest(s): ' + ($namedPackages -join ', ')) }
+            foreach ($s in $samples) { Write-Report "    $s" }
 
             $detail = "Servicing logs point to: $($group.Name) ($($stats.Occurrences) occurrence(s)$span)."
             if ($namedPackages.Count -gt 0) { $detail += ' Named component(s): ' + ($namedPackages -join ', ') + '.' }
@@ -2499,12 +2520,18 @@ try {
     }
     Write-Summary "Completed: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
 
+    if ($script:DetailBuffer.Count -gt 0) {
+        Write-SummarySection -Title 'Detailed Report'
+        Write-DetailBuffer
+    }
+
     if ($AsObject) {
         $script:Findings
     }
 } catch {
     Write-Summary "Troubleshooter failed: $($_.Exception.Message)"
     Write-Summary $_.ScriptStackTrace
+    Write-DetailBuffer
     $exitCode = 1
 }
 
