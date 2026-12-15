@@ -37,8 +37,8 @@
     events alone need, so log analysis can see a long-recurring servicing failure's first occurrence.
 
 .PARAMETER LogTailMB
-    How many megabytes from the end of each servicing log (CBS.log, DISM.log, decoded
-    WindowsUpdate.log) to read during log analysis. Defaults to the logTailMB environment variable,
+    How many megabytes from the end of each servicing log (CBS.log, the newest CbsPersist_*.log,
+    DISM.log, decoded WindowsUpdate.log) to read during log analysis. Defaults to the logTailMB environment variable,
     then to 4. Range 1-64. Raise it when a long-running investigation pushed the relevant session
     further back in a busy log.
 
@@ -357,9 +357,9 @@ $script:WuErrorMap = @{
     '0X80070490' = @{ Severity = 'Critical'; Text = 'Element not found - component store / CBS corruption (0x80070490).'; Fix = 'Run DISM /Online /Cleanup-Image /RestoreHealth followed by SFC /scannow.' }
     '0X80070422' = @{ Severity = 'Critical'; Text = 'A required service is disabled (0x80070422).'; Fix = 'Ensure Windows Update-related services are not Disabled (see the Services section above).' }
     '0X800705B4' = @{ Severity = 'Info'; Text = 'Operation timed out (0x800705B4). Often transient.'; Fix = 'Retry the update; investigate only if it recurs.' }
-    '0X80073701' = @{ Severity = 'Critical'; Text = 'A required servicing component is missing (0x80073701).'; Fix = 'Repair the component store with DISM /RestoreHealth.' }
+    '0X80073701' = @{ Severity = 'Critical'; Text = 'A required servicing component is missing (0x80073701).'; Fix = 'Repair the component store with DISM /RestoreHealth. If it cannot repair it, install the full standalone package for the failing KB from the Microsoft Update Catalog, or plan an in-place repair install.' }
     '0X80073D02' = @{ Severity = 'Info'; Text = 'A packaged (Store/UWP) app update is blocked because the app or its files are in use (0x80073D02). Usually transient.'; Fix = 'Close the app or reboot, then retry. No action needed if it does not recur.' }
-    '0X800F0831' = @{ Severity = 'Critical'; Text = 'Component store corruption - a required package is missing (0x800F0831).'; Fix = 'Run DISM /RestoreHealth; may require a repair install if the source package is unavailable.' }
+    '0X800F0831' = @{ Severity = 'Critical'; Text = 'Component store corruption - a required package is missing (0x800F0831).'; Fix = 'Find the package named by "missing catalog" / "Failed to resolve execution package" in CBS.log. /RestoreHealth rarely restores it; install the full standalone package for the failing KB from the Microsoft Update Catalog, or plan an in-place repair install.' }
     '0X800F081F' = @{ Severity = 'Critical'; Text = 'Source files for component store repair could not be found (0x800F081F).'; Fix = 'Supply a known-good source with DISM /RestoreHealth /Source:.' }
     '0X80240022' = @{ Severity = 'Warning'; Text = 'The operation failed for all the updates (0x80240022, WU_E_ALL_UPDATES_FAILED); often security software blocking access to SoftwareDistribution.'; Fix = 'Check for antivirus/backup software locking SoftwareDistribution, then review CBS.log / WindowsUpdate.log for the per-update failure.' }
     '0X8024000B' = @{ Severity = 'Info'; Text = 'Operation was cancelled (0x8024000B).'; Fix = 'Usually benign - the scan or install was superseded or cancelled. Retry.' }
@@ -520,7 +520,7 @@ function Get-LogTail {
 
 # Known-benign CBS/DISM lines that match the error keywords but never indicate a servicing failure.
 # A denylist, not an Info-level filter: real CBS failures are often logged at Info level.
-$script:LogNoisePattern = '(?i)performance datapoint is invalid|Not able to add .+ to Windows Error Report|lower than last tick count|Lookup in table by path failed|Time_InternalToPublic failed|EnumeratePathEx: FindFirstFile failed .*GLE = 0x3\b'
+$script:LogNoisePattern = '(?i)performance datapoint is invalid|Not able to add .+ to Windows Error Report|lower than last tick count|store corruption status report is incomplete|Lookup in table by path failed|Time_InternalToPublic failed|EnumeratePathEx: FindFirstFile failed .*GLE = 0x3\b'
 
 function Select-UpdateLogLines {
     # Keep in-window error/warning lines, each paired with its parsed timestamp (null when unparseable).
@@ -556,11 +556,12 @@ $script:LogMarkerMap = @(
     [PSCustomObject]@{ Cause = 'Missing sub-package manifest (UUP)'; Severity = 'Critical'; Pattern = '(?i)could not find missing package manifest/?cat for package|manifest of corrupted package:.*not found|after uup download,? some manifests are still missing|failed to collect corrupted payload'; Recommendation = 'WU''s online (UUP) repair ran but still cannot supply a needed sub-package manifest. Copy the named .mum/.cat from C:\Windows\Servicing\Packages on a known-good device at the identical build/patch level (icacls /save -> takeown -> replace -> icacls /restore to preserve the TrustedInstaller ACL), then re-run DISM /RestoreHealth.' }
     # Must precede 'Component store corruption': its 'corrupt' pattern would swallow 'mark store corrupt'.
     [PSCustomObject]@{ Cause = 'Delta hydration (PSFX) failure'; Severity = 'Critical'; Pattern = '(?:0x)?800f0986|(?:0x)?800f0984|PSFX_E_|Hydration failed|deltahydrator|delta_library\.cpp|Hashes for file member'; Recommendation = 'An update delta could not be applied to a stored base payload. DISM /ScanHealth usually reports healthy and /RestoreHealth usually does not fix this. Identify the component/file named in CBS.log (see "Named component(s)"), then compare that component''s WinSxS base payload with a healthy device at the same build, or test the delta chain (winsxs-hydration-repair: Test-ComponentDeltaChain.ps1). If many components are affected, plan an in-place repair install.' }
-    [PSCustomObject]@{ Cause = 'Component store corruption'; Severity = 'Critical'; Pattern = '(?:0x)?800f0900|(?:0x)?80073712|(?:0x)?80073701|(?:0x)?800f0831|(?:0x)?80070490|CBS_E_XML_PARSER_FAILURE|STORE_CORRUPT|corrupt'; Recommendation = 'Run DISM /Online /Cleanup-Image /RestoreHealth then SFC /scannow. If RestoreHealth cannot self-repair, supply a matching-build source (DISM /RestoreHealth /Source:WIM:<path> /LimitAccess).' }
+    [PSCustomObject]@{ Cause = 'Missing package catalog/manifest (0x800F0831)'; Severity = 'Critical'; Pattern = '(?:0x)?800f0831|missing catalog|stored catalog path'; Recommendation = 'An update references a package whose stored .cat/.mum is missing (see "Named component(s)"). DISM /RestoreHealth rarely restores it. Install the full standalone package for the failing KB from the Microsoft Update Catalog (DISM /Online /Add-Package with the extracted .cab, or the .msu), which carries its own catalogs. If that also fails, copy the named .mum/.cat from a healthy device at the same build, or plan an in-place repair install with current media.' }
+    [PSCustomObject]@{ Cause = 'Component store corruption'; Severity = 'Critical'; Pattern = '(?:0x)?800f0900|(?:0x)?80073712|(?:0x)?80073701|(?:0x)?800f0831|(?:0x)?80070490|CBS_E_XML_PARSER_FAILURE|STORE_CORRUPT|corrupt'; Recommendation = 'Run DISM /Online /Cleanup-Image /RestoreHealth then SFC /scannow. If RestoreHealth cannot self-repair, supply a matching-build source (DISM /RestoreHealth /Source:WIM:<path> /LimitAccess); if an update still fails, install the full standalone package for the failing KB from the Microsoft Update Catalog, or plan an in-place repair install.' }
     [PSCustomObject]@{ Cause = 'Missing source/payload files'; Severity = 'Critical'; Pattern = '(?:0x)?800f081f|(?:0x)?800f0906|(?:0x)?800f0907|source files could not be found|cannot find the (file|source)'; Recommendation = 'Supply a known-good source with DISM /RestoreHealth /Source:.' }
     [PSCustomObject]@{ Cause = 'Access denied / file in use'; Severity = 'Warning'; Pattern = '(?:0x)?80070005|(?:0x)?80070020|access is denied|being used by another process|sharing violation'; Recommendation = 'Reboot to release locked files, or pause antivirus/backup agents, then retry.' }
     [PSCustomObject]@{ Cause = 'Network / proxy / download'; Severity = 'Warning'; Pattern = '(?:0x)?80072ee[27]|(?:0x)?80072efd|(?:0x)?8024402c|(?:0x)?80244022|name not resolved|could not (connect|be resolved)'; Recommendation = 'Check connectivity, proxy, and TLS (see the Connectivity sections above), then retry.' }
-    [PSCustomObject]@{ Cause = 'Servicing stack / pending operations'; Severity = 'Warning'; Pattern = '(?:0x)?80242017|pending\.xml|poqexec|reboot required(?!\s*[:=]\s*no)|servicing stack'; Recommendation = 'Install the latest servicing stack update (SSU) and complete any pending reboot, then retry.' }
+    [PSCustomObject]@{ Cause = 'Servicing stack / pending operations'; Severity = 'Warning'; Pattern = '(?:0x)?80242017|pending\.xml|poqexec|servicing stack'; Recommendation = 'Install the latest servicing stack update (SSU) and complete any pending reboot, then retry.' }
     [PSCustomObject]@{ Cause = 'System shutting down'; Severity = 'Info'; Pattern = '(?:0x)?8007045b|ERROR_SHUTDOWN_IN_PROGRESS'; Recommendation = 'A servicing call was refused because Windows was shutting down; benign unless it lines up with an interrupted install. Retry after the device is back up.' }
 )
 
@@ -623,9 +624,19 @@ function Get-LatestRepairOutcome {
     $best = $null
 
     foreach ($src in $Sources) {
+        # CBS finalizes read-only sessions too (WMI/DISM inventory queries, often every few minutes), so a
+        # 'finalized' line only counts when the same session executed a package change or a repair.
+        $activeSessions = New-Object 'System.Collections.Generic.HashSet[string]'
+        foreach ($line in $src.Tail) {
+            if ($line -match '(?i)Exec: Processing|repair' -and $line -notmatch '(?i)finalized' -and $line -match 'Session:\s*(\d+_\d+)') {
+                [void]$activeSessions.Add($Matches[1])
+            }
+        }
+
         foreach ($line in $src.Tail) {
             if ([string]::IsNullOrWhiteSpace($line)) { continue }
             if ($line -notmatch $contextRx) { continue }
+            if ($line -match '(?i)Session:\s*(\d+_\d+)\s+finalized' -and -not $activeSessions.Contains($Matches[1])) { continue }
             $hr = [regex]::Match($line, $hrRx)
             if (-not $hr.Success) { continue }
 
@@ -2208,6 +2219,11 @@ function Invoke-UpdateLogAnalysis {
 
     $sources = New-Object System.Collections.Generic.List[object]
     $sources.Add([PSCustomObject]@{ Name = 'CBS.log'; Path = (Join-Path $env:SystemRoot 'Logs\CBS\CBS.log') })
+    # CBS rotates CBS.log often (e.g. at TrustedInstaller start), so a failed install's lines are frequently
+    # already in the newest persisted log. Read that one too; older rotations are compressed to .cab.
+    $persisted = Get-ChildItem -Path (Join-Path $env:SystemRoot 'Logs\CBS') -Filter 'CbsPersist_*.log' -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if ($persisted) { $sources.Add([PSCustomObject]@{ Name = $persisted.Name; Path = $persisted.FullName }) }
     $sources.Add([PSCustomObject]@{ Name = 'DISM.log'; Path = (Join-Path $env:SystemRoot 'Logs\DISM\dism.log') })
 
     # WindowsUpdate.log is ETL-based on Win10+/Server 2016+; decode to a temp file, parse, delete.
@@ -2286,14 +2302,14 @@ function Invoke-UpdateLogAnalysis {
         $when = $outcome.Timestamp.ToString('yyyy-MM-dd HH:mm')
         Write-Report ''
         if ($outcome.Code -eq '0x00000000') {
-            Write-Report ('Last CBS/DISM session outcome ({0}, {1}): success (HRESULT 0x0 / S_OK).' -f $outcome.Log, $when)
+            Write-Report ('Last install/repair session outcome ({0}, {1}): success (HRESULT 0x0 / S_OK).' -f $outcome.Log, $when)
             Add-Finding -Category 'Log Analysis' -Severity 'OK' `
-                -Detail ('The most recent CBS/DISM session (repair or install) finalized successfully (HRESULT 0x0 / S_OK) on {0} ({1}).' -f $when, $outcome.Log)
+                -Detail ('The most recent CBS/DISM install or repair session finalized successfully (HRESULT 0x0 / S_OK) on {0} ({1}).' -f $when, $outcome.Log)
         } else {
             $oInfo = Get-WuErrorInfo -ErrorCode $outcome.Code
-            Write-Report ('Last CBS/DISM session outcome ({0}, {1}): {2} - {3}' -f $outcome.Log, $when, $outcome.Code, $oInfo.Text)
+            Write-Report ('Last install/repair session outcome ({0}, {1}): {2} - {3}' -f $outcome.Log, $when, $outcome.Code, $oInfo.Text)
             Add-Finding -Category 'Log Analysis' -Severity $oInfo.Severity `
-                -Detail ('The most recent CBS/DISM session (repair or install) ({0}, {1}) finalized with {2}: {3}' -f $outcome.Log, $when, $outcome.Code, $oInfo.Text) `
+                -Detail ('The most recent CBS/DISM install or repair session ({0}, {1}) finalized with {2}: {3}' -f $outcome.Log, $when, $outcome.Code, $oInfo.Text) `
                 -Recommendation $oInfo.Fix
         }
     }
