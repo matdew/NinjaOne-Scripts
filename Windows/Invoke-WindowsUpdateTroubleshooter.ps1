@@ -38,9 +38,9 @@
 
 .PARAMETER LogTailMB
     How many megabytes from the end of each servicing log (CBS.log, the newest CbsPersist_*.log,
-    DISM.log, decoded WindowsUpdate.log) to read during log analysis. Defaults to the logTailMB environment variable,
-    then to 4. Range 1-64. Raise it when a long-running investigation pushed the relevant session
-    further back in a busy log.
+    DISM.log, decoded WindowsUpdate.log) to read during log analysis. Defaults to the logTailMB environment
+    variable; when neither is set, the CBS logs use 16 and the others 4. Range 1-64. Raise it when a
+    long-running investigation pushed the relevant session further back in a busy log.
 
 .PARAMETER SkipSetupDiag
     Skip SetupDiag entirely, including reading Windows Setup's own results. Guarantees the run
@@ -63,7 +63,7 @@
       - Failure Lookback Days (Integer): Days of Windows Update event and CBS/DISM log history to
         scan. Default 30. Env var: failureLookbackDays
       - Log Tail MB (Integer): Megabytes to read from the end of each servicing log during log
-        analysis. Default 4, range 1-64. Env var: logTailMB
+        analysis. Default 16 for CBS logs and 4 for the rest; a set value applies to all. Range 1-64. Env var: logTailMB
       - Detailed (Checkbox): Also print the full per-check report. Default off. Env var: detailed
       - Log Analysis (Dropdown: Auto/Skip/Force): Controls CBS/DISM/WindowsUpdate log analysis.
         Auto (default) runs it only on detected failures; Skip disables it; Force always runs it.
@@ -531,11 +531,27 @@ function Get-LogTail {
 
 # Known-benign CBS/DISM lines that match the error keywords but never indicate a servicing failure.
 # A denylist, not an Info-level filter: real CBS failures are often logged at Info level.
-$script:LogNoisePattern = '(?i)performance datapoint is invalid|Not able to add .+ to Windows Error Report|lower than last tick count|store corruption status report is incomplete|Lookup in table by path failed|Time_InternalToPublic failed|EnumeratePathEx: FindFirstFile failed .*GLE = 0x3\b'
+$script:LogNoisePattern = '(?i)performance datapoint is invalid|Not able to add .+ to Windows Error Report|lower than last tick count|store corruption status report is incomplete|Failed to check membership|Lookup in table by path failed|Time_InternalToPublic failed|EnumeratePathEx: FindFirstFile failed .*GLE = 0x3\b'
+
+function ConvertFrom-LogTimestamp {
+    # Leading 'yyyy-MM-dd HH:mm:ss' (CBS/DISM) or 'yyyy/MM/dd HH:mm:ss' (decoded WU) to a whole-second
+    # [datetime]; $null when absent or invalid. Get-Date -Year..-Second keeps the *current* milliseconds,
+    # so same-second lines compared unequal and inflated per-timestamp occurrence counts.
+    param([string]$Line)
+
+    $m = [regex]::Match($Line, '^\s*(\d{4})[-/](\d{2})[-/](\d{2})[ T](\d{2}):(\d{2}):(\d{2})')
+    if (-not $m.Success) { return $null }
+    $parsed = [datetime]::MinValue
+    $text = '{0}-{1}-{2} {3}:{4}:{5}' -f $m.Groups[1].Value, $m.Groups[2].Value, $m.Groups[3].Value, $m.Groups[4].Value, $m.Groups[5].Value, $m.Groups[6].Value
+    if ([datetime]::TryParseExact($text, 'yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$parsed)) {
+        return $parsed
+    }
+    return $null
+}
 
 function Select-UpdateLogLines {
     # Keep in-window error/warning lines, each paired with its parsed timestamp (null when unparseable).
-    # CBS/DISM stamp 'yyyy-MM-dd HH:mm:ss'; decoded WU uses 'yyyy/MM/dd'.
+    # The keyword test runs first so only candidate lines pay for timestamp parsing (CBS tails are large).
     param(
         [string[]]$Lines,
         [datetime]$Cutoff
@@ -544,18 +560,11 @@ function Select-UpdateLogLines {
     $out = New-Object System.Collections.Generic.List[object]
     foreach ($line in $Lines) {
         if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        if ($line -notmatch '(?i)(,\s*error\b|,\s*warning\b|\bfailed\b|\bwarning:|\b0x[0-9a-f]{8}\b|\berror\b)') { continue }
         if ($line -match $script:LogNoisePattern) { continue }
-        $ts = $null
-        if ($line -match '^\s*(\d{4})[-/](\d{2})[-/](\d{2})[ T](\d{2}):(\d{2}):(\d{2})') {
-            try {
-                $ts = Get-Date -Year ([int]$Matches[1]) -Month ([int]$Matches[2]) -Day ([int]$Matches[3]) `
-                    -Hour ([int]$Matches[4]) -Minute ([int]$Matches[5]) -Second ([int]$Matches[6])
-                if ($ts -lt $Cutoff) { continue }
-            } catch { $ts = $null; Write-Verbose ('Ignored: ' + $_.Exception.Message) }
-        }
-        if ($line -match '(?i)(,\s*error\b|,\s*warning\b|\bfailed\b|\bwarning:|\b0x[0-9a-f]{8}\b|\berror\b)') {
-            [void]$out.Add([PSCustomObject]@{ Line = $line; Timestamp = $ts })
-        }
+        $ts = ConvertFrom-LogTimestamp -Line $line
+        if ($ts -and $ts -lt $Cutoff) { continue }
+        [void]$out.Add([PSCustomObject]@{ Line = $line; Timestamp = $ts })
     }
     return $out
 }
@@ -651,13 +660,7 @@ function Get-LatestRepairOutcome {
             $hr = [regex]::Match($line, $hrRx)
             if (-not $hr.Success) { continue }
 
-            $ts = $null
-            if ($line -match '^\s*(\d{4})[-/](\d{2})[-/](\d{2})[ T](\d{2}):(\d{2}):(\d{2})') {
-                try {
-                    $ts = Get-Date -Year ([int]$Matches[1]) -Month ([int]$Matches[2]) -Day ([int]$Matches[3]) `
-                        -Hour ([int]$Matches[4]) -Minute ([int]$Matches[5]) -Second ([int]$Matches[6])
-                } catch { $ts = $null }
-            }
+            $ts = ConvertFrom-LogTimestamp -Line $line
             if ($null -eq $ts) { continue }
 
             if ($null -eq $best -or $ts -gt $best.Timestamp) {
@@ -2208,6 +2211,7 @@ function Invoke-UpdateLogAnalysis {
     param(
         [int]$LookbackDays = 30,
         [int]$LogTailMB = 4,
+        [int]$CbsLogTailMB = 16,
         [bool]$Force = $false
     )
 
@@ -2283,7 +2287,9 @@ function Invoke-UpdateLogAnalysis {
             $anyLogRead = $true
             $lastWrite = ''
             try { $lastWrite = (Get-Item -LiteralPath $src.Path -ErrorAction Stop).LastWriteTime } catch { Write-Verbose ('Ignored: ' + $_.Exception.Message) }
-            $rawTail = Get-LogTail -Path $src.Path -MaxBytes ($LogTailMB * 1MB)
+            $tailMB = $LogTailMB
+            if ($src.Name -like 'CBS*') { $tailMB = $CbsLogTailMB }
+            $rawTail = Get-LogTail -Path $src.Path -MaxBytes ($tailMB * 1MB)
             $rawTails.Add([PSCustomObject]@{ Name = $src.Name; Tail = $rawTail })
             $errLines = @(Select-UpdateLogLines -Lines $rawTail -Cutoff $cutoff)
             Write-Report ('{0}: {1} recent error/warning line(s) in the last {2} days (last write {3}).' -f $src.Name, $errLines.Count, $LookbackDays, $lastWrite)
@@ -2324,9 +2330,12 @@ function Invoke-UpdateLogAnalysis {
         } else {
             $oInfo = Get-WuErrorInfo -ErrorCode $outcome.Code
             Write-Report ('Last install/repair session outcome ({0}, {1}): {2} - {3}' -f $outcome.Log, $when, $outcome.Code, $oInfo.Text)
+            # Skip the fix when an earlier finding (usually Update Events, same code) already gives it.
+            $oFix = $oInfo.Fix
+            if (@($script:Findings | Where-Object { $_.Recommendation -eq $oFix }).Count -gt 0) { $oFix = '' }
             Add-Finding -Category 'Log Analysis' -Severity $oInfo.Severity `
                 -Detail ('The most recent CBS/DISM install or repair session ({0}, {1}) finalized with {2}: {3}' -f $outcome.Log, $when, $outcome.Code, $oInfo.Text) `
-                -Recommendation $oInfo.Fix
+                -Recommendation $oFix
         }
     }
 
@@ -2336,10 +2345,13 @@ function Invoke-UpdateLogAnalysis {
         return
     }
 
-    # Rank known causes by severity, then by how often they appear; report the top 3 as separate findings.
+    # Rank known causes by severity, then by LogMarkerMap order (specific rules precede generic ones, so the
+    # actionable cause outranks a more frequent generic one); report the top 3 as separate findings.
     $rank = @{ 'OK' = 0; 'Info' = 1; 'Warning' = 2; 'Critical' = 3 }
+    $ruleOrder = @{}
+    for ($r = 0; $r -lt $script:LogMarkerMap.Count; $r++) { $ruleOrder[$script:LogMarkerMap[$r].Cause] = $r }
     $known = @($hits | Where-Object { $_.Cause -ne 'Other' })
-    $groups = @($known | Group-Object Cause | Sort-Object @{ Expression = { $rank[$_.Group[0].Severity] } }, Count -Descending)
+    $groups = @($known | Group-Object Cause | Sort-Object @{ Expression = { $rank[$_.Group[0].Severity] }; Descending = $true }, @{ Expression = { $ruleOrder[$_.Name] }; Descending = $false })
 
     if ($groups.Count -gt 0) {
         $topGroups = @($groups | Select-Object -First 3)
@@ -2407,6 +2419,11 @@ try {
     }
     if ($logTailSizeMB -lt 1) { $logTailSizeMB = 4 } elseif ($logTailSizeMB -gt 64) { $logTailSizeMB = 64 }
 
+    # CBS logs default to 16 MB: a cumulative-update install logs heavily, so its failure is often more than
+    # 4 MB from the end. An explicit tail size (param or script variable) applies to every log.
+    $cbsTailSizeMB = 16
+    if ($PSBoundParameters.ContainsKey('LogTailMB') -or (Get-ScriptVarString -Name 'logTailMB')) { $cbsTailSizeMB = $logTailSizeMB }
+
     # Explicit -Detailed wins; else the NinjaOne script variable; else off.
     if ($PSBoundParameters.ContainsKey('Detailed')) {
         $script:ShowDetails = [bool]$Detailed
@@ -2463,7 +2480,7 @@ try {
         Write-Section -Title 'Update Log Analysis'
         Write-Report 'Skipped by Log Analysis = Skip. No logs were read or decoded.'
     } else {
-        Invoke-UpdateLogAnalysis -LookbackDays $lookbackDays -LogTailMB $logTailSizeMB -Force ($logAnalysisMode -eq 'Force')
+        Invoke-UpdateLogAnalysis -LookbackDays $lookbackDays -LogTailMB $logTailSizeMB -CbsLogTailMB $cbsTailSizeMB -Force ($logAnalysisMode -eq 'Force')
     }
 
     if ($SkipSetupDiag) {
